@@ -56,10 +56,11 @@ export default function PeoplePage() {
     placeholderData: (p) => p,
   });
   const isAdmin = atLeast(user?.role, "org_admin");
+  const isManager = user?.role === "manager";
 
   return (
     <>
-      <PageHeader title="Learners & departments" subtitle="Every person here is SYNTHETIC (generated with Faker). There is no real-contact import." />
+      <PageHeader title="Learners & departments" subtitle="People use in-app simulation previews and training. Synthetic profiles are generated; invited employees use their accounts. No simulation emails are sent." />
       {isAdmin && (
         <div className="mb-4 grid gap-4 md:grid-cols-2">
           <Card title="Add department">
@@ -107,11 +108,12 @@ export default function PeoplePage() {
       )}
       <div className="mb-3 grid gap-3 sm:grid-cols-2">
         <Input label="Search people" value={q} onChange={(e) => { setQ(e.target.value); setPage(1); }} />
-        <Select label="Department" value={dept} onChange={(e) => { setDept(e.target.value); setPage(1); }}>
+        {!isManager && <Select label="Department" value={dept} onChange={(e) => { setDept(e.target.value); setPage(1); }}>
           <option value="">All departments</option>
           {depts.data?.items.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-        </Select>
+        </Select>}
       </div>
+      {isManager && <p className="mb-3 text-sm text-slate-600 dark:text-slate-400">Showing employee accounts in your department.</p>}
       <div className="grid gap-4 lg:grid-cols-[1fr_380px]">
         <div>
           {targets.isLoading && <Loading />}
@@ -119,7 +121,7 @@ export default function PeoplePage() {
           {targets.data?.items.length === 0 && <EmptyState title="No people found" />}
           {targets.data && targets.data.items.length > 0 && (
             <>
-              <Table caption="Synthetic people" head={["Name", "Email", "Department", "Account"]}>
+              <Table caption="Learners and employee accounts" head={["Name", "Email", "Department", "Account"]}>
                 {targets.data.items.map((t) => (
                   <tr key={t.id} className={selected === t.id ? "bg-blue-50 dark:bg-blue-950" : ""}>
                     <td className="px-2 py-1">

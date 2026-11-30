@@ -27,8 +27,12 @@ ANALYST_PROMPT = (
 )
 
 COACH_PROMPT = (
-    "Write exactly 3 short, encouraging microlearning tips (title max 8 words, body max 45 words) for a learner "
-    "with this synthetic training history. Focus on their weakest categories. Reply as JSON: "
+    "Write exactly 3 short, encouraging microlearning tips (title max 8 words, body max 45 words) for the learner "
+    "based on their training history. First look for repeated email types in clicked_email_types and prioritize "
+    "the types with the most clicks; use failed_categories to identify the red flags within those types. Use "
+    "clicked_scenarios for concrete examples when useful, but coach the recurring pattern rather than just one email. "
+    "A simulated click is a learning opportunity, not proof of carelessness. Do not invent events, email details, or "
+    "company policies. If there are no clicked scenarios, give practical tips for the listed weak categories. Reply as JSON: "
     '{"tips": [{"title": "...", "body": "...", "category": "..."}]}'
 )
 
@@ -38,14 +42,33 @@ QA_PROMPT = (
     "If the excerpts do not contain the answer, reply exactly: not in knowledge base"
 )
 
+GENERAL_QA_PROMPT = (
+    "Answer the user's question with practical, defensive cybersecurity-awareness guidance in plain language. "
+    "This is general guidance, not a claim about the user's organization. Do not invent policies, contacts, "
+    "or statistics. For phishing questions, emphasize independently verifying requests, not opening suspicious "
+    "links or attachments, and reporting suspicious messages through the organization's normal channel. "
+    "If the question is unrelated to cybersecurity awareness, say briefly that this assistant is for security training."
+)
+
 GENERATOR_PROMPT = (
     "Generate a fictional training example for a cybersecurity awareness class. The fictional_brand MUST be "
     f"exactly one of: {', '.join(sorted(FICTIONAL_BRANDS))}. Never use any other company name. "
-    "The output is for recognition training, not deception. Always include a red_flags array explaining "
-    "what makes this suspicious. Use only domains ending in .example. Reply as JSON: "
-    '{"subject": "...", "body_text": "...", "fictional_brand": "...", "difficulty": "easy|medium|hard", '
+    "The output is for recognition training, not deception. If a training theme is supplied, use it as a "
+    "trend-inspired scenario without asserting unverified facts or naming real brands. Always include a red_flags array explaining "
+    "what makes this suspicious. Use only domains ending in .example. Also create a concise campaign name "
+    "and defensive learning objective. Return JSON with these fields: "
+    '{"campaign_name": "short training campaign name", "campaign_description": "defensive learning objective", '
+    '"subject": "...", "body_text": "...", "fictional_brand": "...", "difficulty": "easy|medium|hard", '
     '"red_flags": [{"category": "...", "description": "...", "cue": "<exact text from body_text>"}], '
     '"watermark": "SIMULATION — TRAINING ONLY"}'
+)
+
+TREND_THEMES_PROMPT = (
+    "Recommend exactly seven trend-inspired themes for fictional, defensive phishing-awareness simulations. "
+    "Use timely workplace topics that people may recognize, but do not claim live trend statistics or name "
+    "real organizations, products, or people. Keep each topic generic and safe for a fictional-brand email. "
+    "Return only JSON in this shape: {\"themes\":[{\"title\":\"short label\",\"topic\":\"generation prompt theme\","
+    "\"reason\":\"one sentence why it is useful for awareness training\"}]}"
 )
 
 DEFENSIVE_ALTERNATIVE = (

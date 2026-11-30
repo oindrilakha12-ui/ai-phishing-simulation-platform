@@ -29,6 +29,7 @@ from app.ai.prompts import (
     COACH_PROMPT,
     DEFENSIVE_ALTERNATIVE,
     GENERATOR_PROMPT,
+    GENERAL_QA_PROMPT,
     QA_PROMPT,
     ROUTER_PROMPT,
 )
@@ -43,6 +44,14 @@ RequestType = Literal["analyze", "coach", "qa", "generate_example", "out_of_scop
 KNOWN_REAL_BRANDS = ["gmail", "paypal", "amazon", "apple", "microsoft", "facebook", "bank"]
 DEMO_EXPLANATION_LABEL = "DEMO — example explanation"
 NOT_IN_KB = "not in knowledge base"
+DEMO_QA_FALLBACK = (
+    "The knowledge base doesn't have a specific answer, so here's general safety guidance: check the full "
+    "sender address and domain, and compare any link's actual destination with what the message claims. Be wary "
+    "of unexpected urgency, requests for passwords or payment, and unexpected attachments. These clues alone "
+    "don't prove a message is fake. Don't click or reply; verify the request through a contact method you already "
+    "trust, then report the message using your organization's normal process. You can paste the email into the "
+    "Analyzer tab for a closer check."
+)
 
 
 class AgentState(TypedDict, total=False):
@@ -134,13 +143,25 @@ def analyst_node(state: AgentState) -> dict:
         return {"result": result}
     summary = "\n".join(f"- {i['id']}: {i['title']} ({i['severity']}) evidence: {i['evidence']}"
                         for i in h["indicators"]) or "- none"
-    res = provider.complete(ANALYST_PROMPT, f"Indicators:\n{summary}\n\n<email>\n{text[:6000]}\n</email>")
-    data = parse_json(res.text)
-    notes = data.get("indicator_notes", {})
-    for ind in result["indicators"]:
-        ind["llm_note"] = notes.get(ind["id"])
-    result["explanation"] = str(data.get("explanation", ""))[:3000]
-    return {"result": result, "usage": _usage(res)}
+    try:
+        res = provider.complete(ANALYST_PROMPT, f"Indicators:\n{summary}\n\n<email>\n{text[:6000]}\n</email>")
+        data = parse_json(res.text)
+        notes = data.get("indicator_notes", {})
+        for ind in result["indicators"]:
+            ind["llm_note"] = notes.get(ind["id"])
+        result["explanation"] = str(data.get("explanation", ""))[:3000]
+        return {"result": result, "usage": _usage(res)}
+    except Exception as exc:  # noqa: BLE001 - keep deterministic analysis available during provider outages
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        result["demo_mode"] = True
+        result["llm_fallback"] = True
+        result["llm_fallback_reason"] = f"HTTP {status}" if status else type(exc).__name__
+        result["explanation"] = (
+            f"[{DEMO_EXPLANATION_LABEL}] The live AI provider could not complete this request. "
+            "The rule-based checks below are still available. Review the email carefully and report it if unsure."
+        )
+        log.warning("analyst_llm_fallback", extra={"reason": result["llm_fallback_reason"]})
+        return {"result": result}
 
 
 def coach_node(state: AgentState) -> dict:
@@ -152,13 +173,21 @@ def coach_node(state: AgentState) -> dict:
         for t in tips:
             t["title"] = f"{t['title']}"
         return {"result": {"tips": tips, "demo_mode": True, "based_on": history}}
-    res = provider.complete(COACH_PROMPT, f"Synthetic learner history: {history}")
-    data = parse_json(res.text)
-    tips = [{"title": str(t.get("title", ""))[:80], "body": str(t.get("body", ""))[:400],
-             "category": str(t.get("category", "general"))[:40]} for t in data.get("tips", [])][:3]
-    if len(tips) < 3:
-        raise ValueError("coach returned fewer than 3 tips")
-    return {"result": {"tips": tips, "demo_mode": False, "based_on": history}, "usage": _usage(res)}
+    try:
+        res = provider.complete(COACH_PROMPT, f"Synthetic learner history: {history}")
+        data = parse_json(res.text)
+        tips = [{"title": str(t.get("title", ""))[:80], "body": str(t.get("body", ""))[:400],
+                 "category": str(t.get("category", "general"))[:40]} for t in data.get("tips", [])][:3]
+        if len(tips) < 3:
+            raise ValueError("coach returned fewer than 3 tips")
+        return {"result": {"tips": tips, "demo_mode": False, "based_on": history}, "usage": _usage(res)}
+    except Exception as exc:  # noqa: BLE001 - preserve the coach when the configured provider fails
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f"HTTP {status}" if status else type(exc).__name__
+        log.warning("coach_llm_fallback", extra={"reason": reason})
+        tips = tips_for(weak)
+        return {"result": {"tips": tips, "demo_mode": True, "based_on": history,
+                           "llm_fallback": True, "llm_fallback_reason": reason}}
 
 
 def qa_node(state: AgentState) -> dict:
@@ -167,10 +196,25 @@ def qa_node(state: AgentState) -> dict:
     confident = [h for h in hits if h["similarity"] >= rag.MIN_SIMILARITY]
     sources = [{"title": h["title"], "slug": h["slug"], "chunk_preview": h["text"][:220],
                 "similarity": h["similarity"]} for h in confident]
-    if not confident:
-        return {"result": {"answer": NOT_IN_KB, "sources": [], "demo_mode": state["demo_mode"],
-                           "mode": "retrieval_only" if state["demo_mode"] else "rag"}}
     provider = get_provider()
+    if not confident:
+        if provider is None:
+            return {"result": {"answer": DEMO_QA_FALLBACK, "sources": [], "demo_mode": True,
+                               "mode": "demo_fallback"}}
+        try:
+            res = provider.complete(GENERAL_QA_PROMPT, question[:4000], max_tokens=700)
+            answer = res.text.strip()
+            if not answer:
+                raise ValueError("AI returned an empty answer")
+            return {"result": {"answer": answer[:4000], "sources": [], "demo_mode": False,
+                               "mode": "general_ai"}, "usage": _usage(res)}
+        except Exception as exc:  # noqa: BLE001 - provide useful guidance if the provider is unavailable
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            reason = f"HTTP {status}" if status else type(exc).__name__
+            log.warning("qa_general_llm_fallback", extra={"reason": reason})
+            return {"result": {"answer": DEMO_QA_FALLBACK, "sources": [], "demo_mode": True,
+                               "mode": "demo_fallback", "llm_fallback": True,
+                               "llm_fallback_reason": reason}}
     if provider is None:  # retrieval-only mode: top chunk is the answer
         top = confident[0]
         return {"result": {"answer": top["text"], "sources": sources[:1], "demo_mode": True,
@@ -178,13 +222,21 @@ def qa_node(state: AgentState) -> dict:
     docs = "\n".join(f'<document title="{h["title"]}">\n{h["text"]}\n</document>' for h in confident)
     history = [m for m in state.get("messages", []) if m.get("role") in ("user", "assistant")][-4:]
     convo = "\n".join(f"{m['role']}: {m['content'][:300]}" for m in history)
-    res = provider.complete(QA_PROMPT, f"{docs}\n\nRecent conversation:\n{convo}\n\nQuestion: {question}")
-    answer = res.text.strip()
-    if NOT_IN_KB in answer.lower():
-        return {"result": {"answer": NOT_IN_KB, "sources": [], "demo_mode": False, "mode": "rag"},
+    try:
+        res = provider.complete(QA_PROMPT, f"{docs}\n\nRecent conversation:\n{convo}\n\nQuestion: {question}")
+        answer = res.text.strip()
+        if NOT_IN_KB in answer.lower():
+            return {"result": {"answer": NOT_IN_KB, "sources": [], "demo_mode": False, "mode": "rag"},
+                    "usage": _usage(res)}
+        return {"result": {"answer": answer[:4000], "sources": sources, "demo_mode": False, "mode": "rag"},
                 "usage": _usage(res)}
-    return {"result": {"answer": answer[:4000], "sources": sources, "demo_mode": False, "mode": "rag"},
-            "usage": _usage(res)}
+    except Exception as exc:  # noqa: BLE001 - return the retrieved guidance without rewriting it
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f"HTTP {status}" if status else type(exc).__name__
+        log.warning("qa_llm_fallback", extra={"reason": reason})
+        return {"result": {"answer": confident[0]["text"], "sources": sources[:1], "demo_mode": True,
+                           "mode": "retrieval_only", "llm_fallback": True,
+                           "llm_fallback_reason": reason}}
 
 
 def generator_node(state: AgentState) -> dict:
@@ -198,6 +250,10 @@ def generator_node(state: AgentState) -> dict:
     res = provider.complete(GENERATOR_PROMPT,
                             f"Difficulty: {difficulty or 'medium'}. Training theme: {topic or 'workplace'}.")
     data = parse_json(res.text)
+    theme = str(topic or "phishing awareness")[:100]
+    data["campaign_name"] = str(data.get("campaign_name") or f"{theme.title()} Awareness Campaign")[:120]
+    data["campaign_description"] = str(data.get("campaign_description") or
+                                       f"Build employee awareness around {theme} and practice recognizing suspicious messages.")[:2000]
     return {"result": {**data, "demo_mode": False}, "usage": _usage(res)}
 
 

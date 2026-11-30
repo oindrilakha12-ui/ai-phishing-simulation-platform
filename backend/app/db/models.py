@@ -27,6 +27,7 @@ class Organization(IdMixin, Base):
     slug: Mapped[str] = mapped_column(String(60), unique=True, index=True)
     # Org-level settings (leaderboard defaults, risk thresholds, etc.)
     settings: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
 class User(IdMixin, TenantMixin, Base):
@@ -37,6 +38,7 @@ class User(IdMixin, TenantMixin, Base):
     role: Mapped[str] = mapped_column(String(20), index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     department_id: Mapped[str | None] = mapped_column(ForeignKey("departments.id"), index=True, nullable=True)
+    manager_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True, nullable=True)
     failed_logins: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     totp_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -69,6 +71,7 @@ class Invite(IdMixin, TenantMixin, Base):
     code_hash: Mapped[str] = mapped_column(String(64), unique=True)
     email: Mapped[str] = mapped_column(String(254))
     role: Mapped[str] = mapped_column(String(20))
+    department_id: Mapped[str | None] = mapped_column(ForeignKey("departments.id"), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
@@ -103,6 +106,14 @@ class Template(IdMixin, TenantMixin, Base):
     red_flags: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     version: Mapped[int] = mapped_column(Integer, default=1)
     source: Mapped[str] = mapped_column(String(20), default="manual")  # manual | ai_demo | ai
+    approval_status: Mapped[str] = mapped_column(String(12), default="approved", index=True)
+    approved_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generated_campaign_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    generated_campaign_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generated_campaign_target_ids: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    generated_campaign_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class TemplateVersion(IdMixin, TenantMixin, Base):
@@ -130,6 +141,7 @@ class Campaign(IdMixin, TenantMixin, Base):
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, index=True)
     completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    target_ids: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     template: Mapped[Template | None] = relationship(lazy="joined")
     departments: Mapped[list[Department]] = relationship(secondary=campaign_departments, lazy="selectin")
 

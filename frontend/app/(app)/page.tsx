@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { CohortBars, DepartmentBars, FlagBars, Heatmap, TrendChart } from "@/components/charts";
 import { useAuth } from "@/components/providers";
-import { Badge, Button, Card, EmptyState, ErrorState, Loading, PageHeader, Select, Stat, TLink, Input } from "@/components/ui";
+import { Badge, Button, Card, EmptyState, ErrorState, Loading, PageHeader, Select, Stat, Table, TLink, Input } from "@/components/ui";
 import { useToast } from "@/components/toast";
 import { api, download } from "@/lib/api";
 import { atLeast, dt, pct } from "@/lib/format";
@@ -53,6 +53,8 @@ function LiveActivity() {
 }
 
 function ManagerDashboard() {
+  const { user } = useAuth();
+  const isManager = user?.role === "manager";
   const toast = useToast();
   const [filters, setFilters] = useState({ campaign_id: "", department_id: "", date_from: "", date_to: "", real_only: "" });
   const query = Object.fromEntries(Object.entries(filters).map(([k, v]) => [k, v || undefined]));
@@ -73,7 +75,9 @@ function ManagerDashboard() {
       <PageHeader
         title="Analytics dashboard"
         subtitle={
-          realOnly
+          isManager
+            ? <>Showing activity, campaign results and training completion for your department only.</>
+            : realOnly
             ? <>Showing only what <b>real logged-in users</b> did in their inbox.</>
             : <>Figures combine <b>synthetic</b> simulated employees with real user activity. Choose &quot;Real users only&quot; to see just real actions.</>
         }
@@ -86,7 +90,7 @@ function ManagerDashboard() {
       />
       <LiveActivity />
       <Card className="mb-4">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className={`grid gap-3 sm:grid-cols-2 ${isManager ? "lg:grid-cols-4" : "lg:grid-cols-5"}`}>
           <Select label="Data" value={filters.real_only} onChange={(e) => setFilters({ ...filters, real_only: e.target.value })}>
             <option value="">All (synthetic + real)</option>
             <option value="true">Real users only</option>
@@ -95,10 +99,10 @@ function ManagerDashboard() {
             <option value="">All campaigns</option>
             {camps.data?.items.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
           </Select>
-          <Select label="Department" value={filters.department_id} onChange={(e) => setFilters({ ...filters, department_id: e.target.value })}>
+          {!isManager && <Select label="Department" value={filters.department_id} onChange={(e) => setFilters({ ...filters, department_id: e.target.value })}>
             <option value="">All departments</option>
             {depts.data?.items.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-          </Select>
+          </Select>}
           <Input label="From" type="date" value={filters.date_from} onChange={(e) => setFilters({ ...filters, date_from: e.target.value })} />
           <Input label="To" type="date" value={filters.date_to} onChange={(e) => setFilters({ ...filters, date_to: e.target.value })} />
         </div>
@@ -148,12 +152,16 @@ function LearnerDashboard() {
   const badges = useQuery({ queryKey: ["badges"], queryFn: () => api<Badges>("/training/badges/me") });
   const inbox = useQuery({ queryKey: ["inbox"], queryFn: () => api<InboxItem[]>("/inbox") });
   const pending = inbox.data?.filter((i) => !i.actions.some((a) => a === "reported" || a === "clicked_sim")) ?? [];
+  const clicked = inbox.data?.filter((i) => i.actions.includes("clicked_sim")).length;
+  const reported = inbox.data?.filter((i) => i.actions.includes("reported")).length;
   const todo = training.data?.filter((e) => e.status !== "completed") ?? [];
   return (
     <>
       <PageHeader title={`Welcome, ${user?.full_name}`} subtitle="Practise spotting phishing safely. Every simulation here is an in-app preview." />
-      <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-4">
-        <Stat label="Simulations to review" value={pending.length} />
+      <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <Stat label="Simulations to review" value={inbox.data ? pending.length : "—"} />
+        <Stat label="Simulations clicked" value={clicked ?? "—"} />
+        <Stat label="Simulations reported" value={reported ?? "—"} />
         <Stat label="Training to finish" value={todo.length} />
         <Stat label="Points" value={badges.data?.points ?? "—"} />
         <Stat label="Quiz streak" value={`${badges.data?.streak_days ?? 0} days`} />
@@ -197,5 +205,24 @@ function LearnerDashboard() {
 
 export default function Dashboard() {
   const { user } = useAuth();
+  if (user?.role === "super_admin") return <SuperAdminDashboard />;
   return atLeast(user?.role, "manager") ? <ManagerDashboard /> : <LearnerDashboard />;
+}
+
+function SuperAdminDashboard() {
+  const orgs = useQuery({ queryKey: ["admin-organizations"], queryFn: () => api<{ id: string; name: string; slug: string; is_active: boolean; created_at: string; users: number; campaigns: number; training_modules: number }[]>("/admin/organizations") });
+  const items = orgs.data ?? [];
+  return <>
+    <PageHeader title="Platform overview" subtitle="Organization access and high level activity across the platform." />
+    <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <Stat label="Organizations" value={orgs.data ? items.length : "—"} />
+      <Stat label="Access enabled" value={orgs.data ? items.filter((o) => o.is_active).length : "—"} />
+      <Stat label="Access disabled" value={orgs.data ? items.filter((o) => !o.is_active).length : "—"} />
+    </div>
+    <Card title="Organizations" actions={<TLink href="/admin">Manage organizations →</TLink>}>
+      {orgs.isLoading ? <Loading /> : !items.length ? <EmptyState title="No organizations yet" /> : <Table caption="Organizations" head={["Organization", "Created", "Users", "Campaigns", "Training", "Access"]}>{items.map((o) => <tr key={o.id}>
+        <td className="px-2 py-2"><b>{o.name}</b><div className="text-xs text-slate-500">{o.slug}</div></td><td className="px-2 py-2">{dt(o.created_at)}</td><td className="px-2 py-2">{o.users}</td><td className="px-2 py-2">{o.campaigns}</td><td className="px-2 py-2">{o.training_modules}</td><td className="px-2 py-2">{o.is_active ? <Badge tone="green">enabled</Badge> : <Badge tone="red">disabled</Badge>}</td>
+      </tr>)}</Table>}
+    </Card>
+  </>;
 }

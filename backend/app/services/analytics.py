@@ -86,11 +86,11 @@ def _kpis(counts: dict[str, int]) -> dict[str, Any]:
     }
 
 
-def campaign_stats(db: Session, org_id: str, campaign_ids: list[str]) -> dict[str, dict[str, Any]]:
+def campaign_stats(db: Session, org_id: str, campaign_ids: list[str], department_id: str | None = None) -> dict[str, dict[str, Any]]:
     """KPIs for many campaigns in ONE grouped query (avoids N+1 on the campaign list page)."""
     if not campaign_ids:
         return {}
-    counts = _pair_counts(db, org_id, Filters(), [SimulationEvent.campaign_id])
+    counts = _pair_counts(db, org_id, Filters(department_id=department_id), [SimulationEvent.campaign_id])
     return {cid: _kpis(counts.get((cid,), {})) for cid in campaign_ids}
 
 
@@ -122,8 +122,12 @@ def _overview(db: Session, org_id: str, f: Filters) -> dict[str, Any]:
 
     enroll_q = select(Enrollment.status, func.count()).where(Enrollment.org_id == org_id,
                                                              Enrollment.deleted_at.is_(None))
-    if f.real_only:
-        enroll_q = enroll_q.join(Target, Target.id == Enrollment.target_id).where(Target.user_id.is_not(None))
+    if f.real_only or f.department_id:
+        enroll_q = enroll_q.join(Target, Target.id == Enrollment.target_id)
+        if f.real_only:
+            enroll_q = enroll_q.where(Target.user_id.is_not(None))
+        if f.department_id:
+            enroll_q = enroll_q.where(Target.department_id == f.department_id)
     enroll_counts = dict(db.execute(enroll_q.group_by(Enrollment.status)).all())
     total_enrolled = sum(enroll_counts.values())
     kpis["completion_rate"] = _rate(enroll_counts.get("completed", 0), total_enrolled)
@@ -189,9 +193,9 @@ LIVE_EVENT_LABELS = {
 }
 
 
-def live_activity(db: Session, org_id: str, limit: int = 20) -> list[dict[str, Any]]:
+def live_activity(db: Session, org_id: str, limit: int = 20, department_id: str | None = None) -> list[dict[str, Any]]:
     """Most recent actions by REAL logged-in users (never synthetic), newest first. Not cached."""
-    ev_rows = db.execute(
+    ev_stmt = (
         select(SimulationEvent.occurred_at, SimulationEvent.event_type, Target.full_name, Campaign.name,
                Department.name)
         .join(Target, Target.id == SimulationEvent.target_id)
@@ -199,16 +203,23 @@ def live_activity(db: Session, org_id: str, limit: int = 20) -> list[dict[str, A
         .join(Department, Department.id == SimulationEvent.department_id)
         .where(SimulationEvent.org_id == org_id, SimulationEvent.deleted_at.is_(None),
                SimulationEvent.is_synthetic.is_(False), SimulationEvent.event_type.in_(LIVE_EVENT_LABELS))
-        .order_by(SimulationEvent.occurred_at.desc()).limit(limit)).all()
+    )
+    if department_id:
+        ev_stmt = ev_stmt.where(SimulationEvent.department_id == department_id)
+    ev_rows = db.execute(ev_stmt.order_by(SimulationEvent.occurred_at.desc()).limit(limit)).all()
     items: list[dict[str, Any]] = [
              {"at": at, "kind": kind, "label": LIVE_EVENT_LABELS[kind], "actor": person, "detail": camp,
               "department": dept, "link": "/campaigns"} for at, kind, person, camp, dept in ev_rows]
 
-    rep_rows = db.execute(
+    rep_stmt = (
         select(ReportedEmail.created_at, ReportedEmail.subject, ReportedEmail.status, User.full_name)
         .join(User, User.id == ReportedEmail.reporter_user_id)
         .where(ReportedEmail.org_id == org_id, ReportedEmail.deleted_at.is_(None))
-        .order_by(ReportedEmail.created_at.desc()).limit(limit)).all()
+    )
+    if department_id:
+        rep_stmt = rep_stmt.join(Target, Target.user_id == User.id).where(
+            Target.org_id == org_id, Target.deleted_at.is_(None), Target.department_id == department_id)
+    rep_rows = db.execute(rep_stmt.order_by(ReportedEmail.created_at.desc()).limit(limit)).all()
     items += [{"at": at, "kind": "report_submitted", "label": "Submitted a suspicious-email report",
                "actor": name, "detail": f"{subject} ({status.replace('_', ' ')})", "department": None,
                "link": "/reports/triage"} for at, subject, status, name in rep_rows]

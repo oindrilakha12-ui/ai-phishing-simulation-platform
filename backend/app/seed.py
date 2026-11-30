@@ -75,7 +75,7 @@ def seed_org(db: Session, spec: dict, rng: random.Random, fake: Faker, with_supe
         roles.insert(0, ("super_admin", "superadmin", "Sam Superadmin"))
     for role, handle, name in roles:
         u = User(org_id=oid, email=f"{handle}@{dom}", full_name=name, password_hash=pw, role=role,
-                 department_id=depts[1].id if role == "learner" else depts[5].id,
+                 department_id=depts[1].id if role in ("learner", "manager") else None,
                  leaderboard_opt_in=handle == "learner")
         db.add(u)
         users.append(u)

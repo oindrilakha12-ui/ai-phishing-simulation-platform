@@ -9,7 +9,7 @@ import type { Page } from "@/lib/types";
 
 type DeptRisk = { department_id: string; department: string; score: number; level: string; people: number; high_risk_people: number };
 type Factor = { key: string; label: string; impact: number; detail: string };
-type TargetRisk = { target_id: string; name: string; department_id: string; score: number; level: string; factors: Factor[] };
+type TargetRisk = { target_id: string; name: string; department_id: string; department: string; score: number; level: string; factors: Factor[] };
 
 const COLORS = ["#1d4ed8", "#b91c1c", "#047857", "#b45309", "#7c3aed", "#0f766e", "#be185d"];
 
@@ -109,10 +109,11 @@ export default function RiskPage() {
         </div>
         {people.data && (
           <>
-            <Table caption="People by risk" head={["Name", "Score", "Level", "Why"]}>
+            <Table caption="People by risk" head={["Name", "Department", "Score", "Level", "Why"]}>
               {people.data.items.map((p) => (
                 <tr key={p.target_id} className="align-top">
                   <td className="px-2 py-1">{p.name}</td>
+                  <td className="px-2 py-1">{p.department}</td>
                   <td className="px-2 py-1 font-semibold">{p.score}</td>
                   <td className="px-2 py-1"><Badge tone={STATUS_TONE[p.level]}>{p.level}</Badge></td>
                   <td className="px-2 py-1">

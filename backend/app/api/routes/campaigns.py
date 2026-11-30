@@ -18,9 +18,10 @@ from app.schemas.common import Message, Page
 from app.schemas.domain import CampaignIn, CampaignOut, CampaignTransition, CampaignUpdate
 from app.services.analytics import campaign_stats
 from app.services.audit import audit_p
+from app.services.learners import ensure_learner_target
 from app.services.notify import notify
 from app.services.safety import build_landing_page
-from app.services.simulation import simulate_campaign
+from app.services.simulation import campaign_targets, simulate_campaign
 from app.services.training import auto_enroll_for_failure
 from app.workers import webhooks
 
@@ -35,12 +36,16 @@ TRANSITIONS: dict[str, set[str]] = {
 }
 
 
-def campaign_out(c: Campaign, stats: dict | None = None) -> dict:
+def campaign_out(c: Campaign, stats: dict | None = None, principal=None) -> dict:
     data = CampaignOut.model_validate(c).model_dump()
     data["template_name"] = c.template.name if c.template else None
     data["template_difficulty"] = c.template.difficulty if c.template else None
-    data["department_ids"] = [d.id for d in c.departments]
-    data["department_names"] = [d.name for d in c.departments]
+    departments = c.departments
+    if principal and principal.role == "manager":
+        departments = [d for d in departments if d.id == principal.department_id]
+    data["department_ids"] = [d.id for d in departments]
+    data["department_names"] = [d.name for d in departments]
+    data["target_ids"] = c.target_ids or []
     data["stats"] = stats
     return data
 
@@ -52,18 +57,45 @@ def _resolve_departments(repo, ids: list[str]) -> list[Department]:
     return depts
 
 
+def _resolve_campaign_targets(db, repo, principal, ids: list[str]) -> list[Target]:
+    if principal.role == "manager" and not principal.department_id:
+        raise AppError("Your manager account needs a department before creating campaigns",
+                       code="department_required", status_code=422)
+    targets = []
+    for target_id in dict.fromkeys(ids):
+        target = repo.get(Target, target_id)
+        employee = repo.get(User, target.user_id) if target.user_id else None
+        if (not employee or not employee.is_active or employee.role != "learner"
+                or (principal.role == "manager" and target.department_id != principal.department_id)):
+            raise AppError("Campaigns can only target active learner accounts in your allowed scope", code="department_mismatch",
+                           status_code=403)
+        targets.append(target)
+    if not targets:
+        raise AppError("Select at least one employee in your department", code="campaign_targets_required", status_code=422)
+    return targets
+
+
+def _scope_manager_campaign(campaign: Campaign, principal) -> None:
+    if principal.role == "manager" and (not principal.department_id or
+            all(d.id != principal.department_id for d in campaign.departments)):
+        raise NotFound("Campaign not found")
+
+
 @router.get("/campaigns", response_model=Page[CampaignOut])
 def list_campaigns(principal: Manager, db: DB, p: Paging,
                    status: Annotated[str | None, Query(pattern="^(draft|scheduled|active|completed)$")] = None):
     repo = repo_for(principal, db)
     stmt = repo.query(Campaign)
+    if principal.role == "manager":
+        stmt = stmt.where(Campaign.departments.any(Department.id == principal.department_id))
     if status:
         stmt = stmt.where(Campaign.status == status)
     page = repo.paginate(stmt, Campaign, page=p.page, page_size=p.page_size, sort=p.sort, order=p.order,
                          search=p.q, search_fields=("name", "description"),
                          sortable=("created_at", "name", "status", "started_at", "scheduled_at"))
-    stats = campaign_stats(db, principal.org_id, [c.id for c in page["items"]])
-    page["items"] = [campaign_out(c, stats.get(c.id)) for c in page["items"]]
+    stats = campaign_stats(db, principal.org_id, [c.id for c in page["items"]],
+                           principal.department_id if principal.role == "manager" else None)
+    page["items"] = [campaign_out(c, stats.get(c.id), principal) for c in page["items"]]
     return page
 
 
@@ -71,10 +103,26 @@ def list_campaigns(principal: Manager, db: DB, p: Paging,
 def create_campaign(body: CampaignIn, request: Request, principal: Manager, db: DB):
     repo = repo_for(principal, db)
     if body.template_id:
-        repo.get(Template, body.template_id)
-    depts = _resolve_departments(repo, body.department_ids)
+        template = repo.get(Template, body.template_id)
+        if template.approval_status != "approved":
+            raise AppError("Template must be approved before campaign creation", code="template_not_approved", status_code=422)
+    target_ids = None
+    if principal.role == "manager":
+        if body.department_ids:
+            raise AppError("Managers must choose employees in their department", code="invalid_campaign_targets", status_code=422)
+        targets = _resolve_campaign_targets(db, repo, principal, body.target_ids)
+        target_ids = [t.id for t in targets]
+        depts = _resolve_departments(repo, list(dict.fromkeys(t.department_id for t in targets)))
+    elif body.target_ids:
+        if body.department_ids:
+            raise AppError("Choose employees or departments, not both", code="invalid_campaign_targets", status_code=422)
+        targets = _resolve_campaign_targets(db, repo, principal, body.target_ids)
+        target_ids = [t.id for t in targets]
+        depts = _resolve_departments(repo, list(dict.fromkeys(t.department_id for t in targets)))
+    else:
+        depts = _resolve_departments(repo, body.department_ids)
     c = repo.add(Campaign, name=body.name, description=body.description, template_id=body.template_id,
-                 scheduled_at=body.scheduled_at, status="draft", created_by=principal.id)
+                 scheduled_at=body.scheduled_at, status="draft", created_by=principal.id, target_ids=target_ids)
     c.departments = depts
     audit_p(db, principal, request, "campaign.created", "campaign", c.id, name=c.name)
     db.commit()
@@ -85,18 +133,43 @@ def create_campaign(body: CampaignIn, request: Request, principal: Manager, db: 
 @router.get("/campaigns/{campaign_id}", response_model=CampaignOut)
 def get_campaign(campaign_id: str, principal: Manager, db: DB):
     c = repo_for(principal, db).get(Campaign, campaign_id)
-    return campaign_out(c, campaign_stats(db, principal.org_id, [c.id]).get(c.id))
+    _scope_manager_campaign(c, principal)
+    stats = campaign_stats(db, principal.org_id, [c.id],
+                           principal.department_id if principal.role == "manager" else None)
+    return campaign_out(c, stats.get(c.id), principal)
 
 
 @router.patch("/campaigns/{campaign_id}", response_model=CampaignOut)
 def update_campaign(campaign_id: str, body: CampaignUpdate, request: Request, principal: Manager, db: DB):
     repo = repo_for(principal, db)
     c = repo.get(Campaign, campaign_id)
+    _scope_manager_campaign(c, principal)
     if c.status not in ("draft", "scheduled"):
         raise AppError("Only draft or scheduled campaigns can be edited", code="campaign_locked", status_code=409)
     changes = body.model_dump(exclude_unset=True)
+    if principal.role == "manager":
+        if changes.get("department_ids"):
+            raise AppError("Managers must choose employees in their department", code="invalid_campaign_targets", status_code=422)
+        selected_ids = changes.pop("target_ids", c.target_ids or []) or []
+        targets = _resolve_campaign_targets(db, repo, principal, selected_ids)
+        c.target_ids = [t.id for t in targets]
+        c.departments = _resolve_departments(repo, list(dict.fromkeys(t.department_id for t in targets)))
+        changes.pop("department_ids", None)
+    else:
+        if "target_ids" in changes:
+            selected_ids = changes.pop("target_ids") or []
+            if selected_ids:
+                targets = _resolve_campaign_targets(db, repo, principal, selected_ids)
+                c.target_ids = [t.id for t in targets]
+                c.departments = _resolve_departments(repo, list(dict.fromkeys(t.department_id for t in targets)))
+            else:
+                c.target_ids = None
+        elif c.target_ids is not None:
+            c.target_ids = None
     if "template_id" in changes and changes["template_id"]:
-        repo.get(Template, changes["template_id"])
+        template = repo.get(Template, changes["template_id"])
+        if template.approval_status != "approved":
+            raise AppError("Template must be approved before campaign creation", code="template_not_approved", status_code=422)
     if "department_ids" in changes:
         c.departments = _resolve_departments(repo, changes.pop("department_ids") or [])
     for k, v in changes.items():
@@ -111,6 +184,7 @@ def update_campaign(campaign_id: str, body: CampaignUpdate, request: Request, pr
 def delete_campaign(campaign_id: str, request: Request, principal: Manager, db: DB):
     repo = repo_for(principal, db)
     c = repo.get(Campaign, campaign_id)
+    _scope_manager_campaign(c, principal)
     if c.status == "active":
         raise AppError("Complete the campaign before deleting it", code="campaign_active", status_code=409)
     repo.soft_delete(c)
@@ -131,9 +205,7 @@ def _launch_in_background(campaign_id: str, org_id: str) -> None:
         ids = webhooks.enqueue(db, org_id, "campaign.activated", {"campaign_id": c.id, "name": c.name,
                                                                   "synthetic_events": n})
         # Tell learners (only those with accounts) that a training simulation is in their inbox.
-        user_ids = db.scalars(select(Target.user_id).where(
-            Target.org_id == org_id, Target.user_id.is_not(None),
-            Target.department_id.in_([d.id for d in c.departments]))).all()
+        user_ids = [target.user_id for target in campaign_targets(db, c) if target.user_id]
         for uid in user_ids:
             notify(db, org_id, uid, "simulation", "New training simulation in your inbox",
                    f"Can you spot the red flags in '{c.name}'?", "/inbox")
@@ -150,7 +222,9 @@ def check_transition(current: str, target: str, c: Campaign) -> None:
         raise AppError(f"Cannot move a campaign from {current} to {target}", code="invalid_transition",
                        status_code=409, details={"allowed": sorted(TRANSITIONS[current])})
     if target in ("scheduled", "active"):
-        missing = [n for n, ok in (("template", c.template_id), ("departments", c.departments)) if not ok]
+        audience_ok = bool(c.target_ids) if c.target_ids is not None else bool(c.departments)
+        audience_name = "employees" if c.target_ids is not None else "departments"
+        missing = [n for n, ok in (("template", c.template_id), (audience_name, audience_ok)) if not ok]
         if target == "scheduled" and not c.scheduled_at:
             missing.append("scheduled_at")
         if missing:
@@ -162,6 +236,13 @@ def check_transition(current: str, target: str, c: Campaign) -> None:
 def transition_campaign(campaign_id: str, body: CampaignTransition, request: Request, principal: Manager,
                         db: DB, background: BackgroundTasks):
     c = repo_for(principal, db).get(Campaign, campaign_id)
+    _scope_manager_campaign(c, principal)
+    if c.target_ids is not None:
+        _resolve_campaign_targets(db, repo_for(principal, db), principal, c.target_ids)
+    elif principal.role == "manager":
+        if c.target_ids is None:
+            raise AppError("Edit this campaign and select employees in your department before launching it",
+                           code="campaign_targets_required", status_code=403)
     check_transition(c.status, body.to, c)
     old = c.status
     c.status = body.to
@@ -182,17 +263,21 @@ def transition_campaign(campaign_id: str, body: CampaignTransition, request: Req
 @router.post("/campaigns/run-scheduler", response_model=Message)
 def run_scheduler(request: Request, principal: Manager, db: DB, background: BackgroundTasks):
     """Activate scheduled campaigns whose time has come (also runs periodically in-process)."""
-    n = activate_due_campaigns(db, principal.org_id, background)
+    n = activate_due_campaigns(db, principal.org_id, background,
+                               created_by=principal.id if principal.role == "manager" else None)
     audit_p(db, principal, request, "campaign.scheduler_run", "campaign", None, activated=n)
     db.commit()
     return {"message": f"Activated {n} campaign(s)"}
 
 
-def activate_due_campaigns(db, org_id: str | None, background: BackgroundTasks | None = None) -> int:
+def activate_due_campaigns(db, org_id: str | None, background: BackgroundTasks | None = None,
+                           created_by: str | None = None) -> int:
     stmt = select(Campaign).where(Campaign.status == "scheduled", Campaign.scheduled_at <= utcnow(),
                                   Campaign.deleted_at.is_(None))
     if org_id:
         stmt = stmt.where(Campaign.org_id == org_id)
+    if created_by:
+        stmt = stmt.where(Campaign.created_by == created_by)
     due = db.scalars(stmt).all()
     for c in due:
         c.status, c.started_at = "active", utcnow()
@@ -208,7 +293,8 @@ def activate_due_campaigns(db, org_id: str | None, background: BackgroundTasks |
 def campaign_events(campaign_id: str, principal: Manager, db: DB, p: Paging,
                     event_type: Annotated[str | None, Query(max_length=24)] = None):
     repo = repo_for(principal, db)
-    repo.get(Campaign, campaign_id)
+    campaign = repo.get(Campaign, campaign_id)
+    _scope_manager_campaign(campaign, principal)
     stmt = repo.query(SimulationEvent).where(SimulationEvent.campaign_id == campaign_id)
     if event_type:
         stmt = stmt.where(SimulationEvent.event_type == event_type)
@@ -226,9 +312,11 @@ def campaign_events(campaign_id: str, principal: Manager, db: DB, p: Paging,
 # ---------------------------------------------------------------- learner inbox (in-app "delivery")
 
 def _my_target(db, user: User) -> Target:
-    t = db.scalar(select(Target).where(Target.user_id == user.id, Target.deleted_at.is_(None)))
+    t = db.scalar(select(Target).where(Target.org_id == user.org_id, Target.user_id == user.id,
+                                       Target.deleted_at.is_(None)))
     if not t:
-        raise NotFound("No learner profile linked to this account")
+        t = ensure_learner_target(db, user)
+        db.commit()
     return t
 
 

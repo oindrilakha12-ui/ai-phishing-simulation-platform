@@ -28,6 +28,7 @@ from app.db.models import (
 )
 from app.schemas.common import Message
 from app.services.audit import audit_p
+from app.services.learners import ensure_learner_target
 from app.services.exports import certificate_pdf
 from app.services.training import complete_lesson, enroll, progress_pct, record_attempt
 
@@ -38,7 +39,8 @@ def _target_for(db, principal) -> Target:
     t = db.scalar(select(Target).where(Target.user_id == principal.id, Target.org_id == principal.org_id,
                                        Target.deleted_at.is_(None)))
     if not t:
-        raise NotFound("No learner profile linked to this account")
+        t = ensure_learner_target(db, principal.user)
+        db.commit()
     return t
 
 

@@ -8,26 +8,30 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, BackgroundTasks, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, EmailStr, Field, HttpUrl
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 
-from app.api.deps import DB, ROLE_RANK, Admin, Learner, Paging, UserOnly, repo_for
+from app.api.deps import DB, ROLE_RANK, Admin, PlatformAdmin, Learner, Paging, UserOnly, repo_for
 from app.core.errors import AppError, Conflict, Forbidden
 from app.core.security import generate_api_key, sha256
 from app.db.base import utcnow
 from app.db.models import (
     ApiKey,
     AuditLog,
+    Department,
     Invite,
     Notification,
     Organization,
     RefreshToken,
+    Target,
     User,
     Webhook,
     WebhookDelivery,
+    Campaign,
+    TrainingModule,
 )
 from app.schemas.auth import UserOut
 from app.schemas.common import Message
-from app.services.audit import audit_p
+from app.services.audit import audit, audit_p
 from app.services.exports import rows_to_csv
 from app.workers import webhooks as wh
 
@@ -48,39 +52,139 @@ def _assignable(principal, role: str) -> None:
 def list_users(principal: Admin, db: DB, p: Paging,
                role: Annotated[str | None, Query(pattern="^(super_admin|org_admin|manager|learner)$")] = None):
     repo = repo_for(principal, db)
-    stmt = repo.query(User)
+    # Platform administrators may share the seed tenant, but are not organization staff.
+    user_stmt = repo.query(User).where(User.role != "super_admin")
     if role:
-        stmt = stmt.where(User.role == role)
-    page = repo.paginate(stmt, User, page=p.page, page_size=p.page_size, sort=p.sort or "full_name",
-                         order=p.order if p.sort else "asc", search=p.q, search_fields=("full_name", "email"),
-                         sortable=("full_name", "email", "role", "created_at", "last_login_at"))
-    page["items"] = [UserOut.model_validate(u).model_dump() for u in page["items"]]
-    return page
+        user_stmt = user_stmt.where(User.role == role)
+    target_stmt = repo.query(Target).where(Target.user_id.is_(None))
+    if role and role != "learner":
+        target_stmt = target_stmt.where(False)
+    if p.q:
+        like = f"%{p.q.lower()}%"
+        user_stmt = user_stmt.where(or_(func.lower(User.full_name).like(like), func.lower(User.email).like(like)))
+        target_stmt = target_stmt.where(or_(func.lower(Target.full_name).like(like), func.lower(Target.email).like(like)))
+
+    rows = []
+    for user in db.scalars(user_stmt).all():
+        item = UserOut.model_validate(user).model_dump()
+        department_id = item["department_id"]
+        if not department_id and item["role"] == "learner":
+            department_id = db.scalar(select(Target.department_id).where(
+                Target.org_id == principal.org_id, Target.user_id == item["id"], Target.deleted_at.is_(None)))
+            item["department_id"] = department_id
+        item["department_name"] = db.scalar(select(Department.name).where(
+            Department.org_id == principal.org_id, Department.id == department_id)) if department_id else None
+        item["has_login"] = True
+        item["is_synthetic_profile"] = False
+        rows.append(item)
+
+    for target in db.scalars(target_stmt).all():
+        department_name = db.scalar(select(Department.name).where(
+            Department.org_id == principal.org_id, Department.id == target.department_id))
+        rows.append({
+            "id": target.id, "email": target.email, "full_name": target.full_name, "role": "learner",
+            "org_id": principal.org_id, "department_id": target.department_id, "department_name": department_name,
+            "manager_id": None, "is_active": True, "totp_enabled": False, "leaderboard_opt_in": False,
+            "last_login_at": None, "created_at": target.created_at, "has_login": False,
+            "is_synthetic_profile": target.is_synthetic,
+        })
+
+    sort = p.sort or "full_name"
+    sortable = ("full_name", "email", "role", "created_at", "last_login_at")
+    if sort not in sortable:
+        raise AppError(f"Cannot sort by '{sort}'. Allowed: {', '.join(sortable)}", code="invalid_sort")
+    rows.sort(key=lambda item: (item.get(sort) is None, item.get(sort) or "", item["id"]),
+              reverse=p.order == "desc" if p.sort else False)
+    start = (p.page - 1) * p.page_size
+    return {"items": rows[start:start + p.page_size], "total": len(rows), "page": p.page,
+            "page_size": p.page_size}
 
 
 class UserPatch(BaseModel):
     role: Literal["org_admin", "manager", "learner"] | None = None
     is_active: bool | None = None
     unlock: bool | None = None
+    department_id: str | None = Field(default=None, max_length=32)
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    email: EmailStr | None = None
+
+
+def _manager_department_taken(db: DB, org_id: str, department_id: str, *, except_user_id: str | None = None,
+                              except_invite_id: str | None = None) -> bool:
+    users = select(User.id).where(User.org_id == org_id, User.role == "manager",
+                                  User.department_id == department_id, User.deleted_at.is_(None))
+    if except_user_id:
+        users = users.where(User.id != except_user_id)
+    invites = select(Invite.id).where(Invite.org_id == org_id, Invite.role == "manager",
+                                      Invite.department_id == department_id, Invite.used_at.is_(None),
+                                      Invite.deleted_at.is_(None), Invite.expires_at > utcnow())
+    if except_invite_id:
+        invites = invites.where(Invite.id != except_invite_id)
+    return db.scalar(users.limit(1)) is not None or db.scalar(invites.limit(1)) is not None
 
 
 @router.patch("/admin/users/{user_id}", response_model=UserOut)
 def patch_user(user_id: str, body: UserPatch, request: Request, principal: Admin, db: DB):
-    u = repo_for(principal, db).get(User, user_id)
+    repo = repo_for(principal, db)
+    u = repo.get(User, user_id)
     if u.id == principal.id and (body.role or body.is_active is False):
         raise AppError("You cannot change your own role or deactivate yourself", code="self_change")
     if ROLE_RANK[u.role] > ROLE_RANK[principal.role]:
         raise Forbidden("Cannot modify a user with a higher role")
     if body.role:
         _assignable(principal, body.role)
+        if body.role in ("manager", "learner"):
+            target_department_id = body.department_id if "department_id" in body.model_fields_set else u.department_id
+            if not target_department_id:
+                raise AppError("Choose a department before assigning this role", code="department_required")
+            repo.get(Department, target_department_id)
+        if body.role == "manager":
+            target_department_id = body.department_id if "department_id" in body.model_fields_set else u.department_id
+            if _manager_department_taken(db, principal.org_id, target_department_id, except_user_id=u.id):
+                raise Conflict("This department already has a manager")
         u.role = body.role
+        if body.role == "org_admin":
+            u.department_id = None
+    if "department_id" in body.model_fields_set:
+        if u.role in ("manager", "learner") and body.department_id is None:
+            raise AppError("Employees and managers must belong to one department", code="department_required")
+        if body.department_id is not None:
+            repo.get(Department, body.department_id)
+        if u.role == "manager":
+            if body.department_id and _manager_department_taken(db, principal.org_id, body.department_id,
+                                                                except_user_id=u.id):
+                raise Conflict("This department already has a manager")
+        u.department_id = body.department_id
+        if u.role == "learner":
+            target = db.scalar(select(Target).where(Target.org_id == principal.org_id,
+                Target.user_id == u.id, Target.deleted_at.is_(None)))
+            if target:
+                target.department_id = body.department_id
+    if body.full_name is not None:
+        u.full_name = body.full_name
+    if body.email is not None:
+        email = body.email.lower()
+        if db.scalar(select(User.id).where(User.email == email, User.id != u.id)):
+            raise Conflict("A user with this email already exists")
+        if db.scalar(select(Target.id).where(Target.org_id == principal.org_id, Target.user_id.is_(None),
+                                             func.lower(Target.email) == email)):
+            raise Conflict("A learner profile with this email already exists")
+        u.email = email
+    if body.full_name is not None or body.email is not None:
+        target = db.scalar(select(Target).where(Target.org_id == principal.org_id,
+            Target.user_id == u.id, Target.deleted_at.is_(None)))
+        if target:
+            if body.full_name is not None:
+                target.full_name = body.full_name
+            if body.email is not None:
+                target.email = u.email
     if body.is_active is not None:
         u.is_active = body.is_active
         if not body.is_active:  # kill their sessions
             db.execute(update(RefreshToken).where(RefreshToken.user_id == u.id).values(revoked_at=utcnow()))
     if body.unlock:
         u.locked_until, u.failed_logins = None, 0
-    audit_p(db, principal, request, "user.updated", "user", u.id, **body.model_dump(exclude_none=True))
+    audit_p(db, principal, request, "user.updated", "user", u.id, **body.model_dump(exclude_unset=True))
     db.commit()
     return u
 
@@ -103,21 +207,30 @@ def delete_user(user_id: str, request: Request, principal: Admin, db: DB):
 
 class InviteIn(BaseModel):
     email: EmailStr
-    role: Literal["org_admin", "manager", "learner"] = "learner"
+    role: Literal["manager", "learner"] = "learner"
+    department_id: str | None = Field(default=None, max_length=32)
 
 
 @router.post("/admin/invites", status_code=201)
 def create_invite(body: InviteIn, request: Request, principal: Admin, db: DB):
     """Creates an in-app invite CODE shown once to the admin. No email is sent."""
     _assignable(principal, body.role)
+    if not body.department_id:
+        raise AppError("Choose a department for this invite", code="department_required")
+    repo = repo_for(principal, db)
+    repo.get(Department, body.department_id)
+    if body.role == "manager" and _manager_department_taken(db, principal.org_id, body.department_id):
+        raise Conflict("This department already has a manager or a pending manager invite")
     if db.scalar(select(User.id).where(User.email == body.email.lower())):
         raise Conflict("A user with this email already exists")
     code = secrets.token_urlsafe(18)
-    inv = repo_for(principal, db).add(Invite, code_hash=sha256(code), email=body.email.lower(), role=body.role,
-                                      expires_at=utcnow() + timedelta(days=7))
-    audit_p(db, principal, request, "invite.created", "invite", inv.id, email=inv.email, role=inv.role)
+    inv = repo.add(Invite, code_hash=sha256(code), email=body.email.lower(), role=body.role,
+                   department_id=body.department_id, expires_at=utcnow() + timedelta(days=7))
+    audit_p(db, principal, request, "invite.created", "invite", inv.id, email=inv.email, role=inv.role,
+            department_id=inv.department_id)
     db.commit()
-    return {"id": inv.id, "code": code, "email": inv.email, "role": inv.role, "expires_at": inv.expires_at,
+    return {"id": inv.id, "code": code, "email": inv.email, "role": inv.role,
+            "department_id": inv.department_id, "expires_at": inv.expires_at,
             "note": "Share this code in person or via your own channel. It is shown only once."}
 
 
@@ -126,7 +239,8 @@ def list_invites(principal: Admin, db: DB, p: Paging):
     repo = repo_for(principal, db)
     page = repo.paginate(repo.query(Invite), Invite, page=p.page, page_size=p.page_size, sort=p.sort,
                          order=p.order, search=p.q, search_fields=("email",), sortable=("created_at", "email"))
-    page["items"] = [{"id": i.id, "email": i.email, "role": i.role, "expires_at": i.expires_at,
+    page["items"] = [{"id": i.id, "email": i.email, "role": i.role, "department_id": i.department_id,
+                      "expires_at": i.expires_at,
                       "used_at": i.used_at, "created_at": i.created_at} for i in page["items"]]
     return page
 
@@ -336,11 +450,91 @@ def patch_settings(body: OrgSettingsIn, request: Request, principal: Admin, db: 
 
 
 @router.get("/admin/organizations")
-def list_orgs(principal: Admin, db: DB):
-    """super_admin sees all organizations (names only); others see their own."""
-    stmt = select(Organization) if principal.role == "super_admin" else select(Organization).where(
-        Organization.id == principal.org_id)
-    return [{"id": o.id, "name": o.name, "slug": o.slug} for o in db.scalars(stmt).all()]
+def list_orgs(principal: PlatformAdmin, db: DB):
+    """Super admins get platform totals and organization activity metadata."""
+    if principal.role != "super_admin":
+        raise Forbidden("Requires role super_admin")
+    orgs = db.scalars(select(Organization).order_by(Organization.created_at.desc())).all()
+    return [
+        {"id": o.id, "name": o.name, "slug": o.slug, "is_active": o.is_active, "created_at": o.created_at,
+         "users": db.scalar(select(func.count()).select_from(User).where(User.org_id == o.id, User.deleted_at.is_(None))) or 0,
+         "campaigns": db.scalar(select(func.count()).select_from(Campaign).where(Campaign.org_id == o.id, Campaign.deleted_at.is_(None))) or 0,
+         "training_modules": db.scalar(select(func.count()).select_from(TrainingModule).where(TrainingModule.org_id == o.id, TrainingModule.deleted_at.is_(None))) or 0}
+        for o in orgs]
+
+
+class OrganizationIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    slug: str = Field(min_length=2, max_length=60, pattern="^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    admin_email: EmailStr | None = None
+
+
+def _super_admin(principal):
+    if principal.role != "super_admin":
+        raise Forbidden("Requires role super_admin")
+
+
+@router.post("/admin/organizations", status_code=201)
+def create_org(body: OrganizationIn, request: Request, principal: PlatformAdmin, db: DB):
+    _super_admin(principal)
+    if db.scalar(select(Organization.id).where((Organization.name == body.name) | (Organization.slug == body.slug))):
+        raise Conflict("An organization with this name or slug already exists")
+    org = Organization(name=body.name, slug=body.slug, settings={}, is_active=True)
+    db.add(org)
+    db.flush()
+    code = None
+    if body.admin_email:
+        email = body.admin_email.lower()
+        if db.scalar(select(User.id).where(User.email == email)):
+            raise Conflict("A user with this email already exists")
+        code = secrets.token_urlsafe(18)
+        inv = Invite(org_id=org.id, code_hash=sha256(code), email=email, role="org_admin",
+                     expires_at=utcnow() + timedelta(days=7))
+        db.add(inv)
+        db.flush()
+        audit(db, org_id=org.id, actor_id=principal.id, actor_email=principal.email, request=request,
+              action="organization.invited", entity_type="invite", entity_id=inv.id, details={"email": email})
+    audit(db, org_id=org.id, actor_id=principal.id, actor_email=principal.email, request=request,
+          action="organization.created", entity_type="organization", entity_id=org.id,
+          details={"name": org.name, "slug": org.slug})
+    db.commit()
+    return {"id": org.id, "name": org.name, "slug": org.slug, "is_active": org.is_active,
+            "created_at": org.created_at, "invite_code": code}
+
+
+class OrganizationAccessIn(BaseModel):
+    is_active: bool
+
+
+@router.patch("/admin/organizations/{org_id}/access")
+def set_org_access(org_id: str, body: OrganizationAccessIn, request: Request, principal: PlatformAdmin, db: DB):
+    _super_admin(principal)
+    org = db.get(Organization, org_id)
+    if not org:
+        raise AppError("Organization not found", code="not_found", status_code=404)
+    if org.id == principal.org_id and not body.is_active:
+        raise AppError("You cannot disable your own organization", code="self_change")
+    org.is_active = body.is_active
+    if not body.is_active:
+        db.execute(update(RefreshToken).where(RefreshToken.user_id.in_(select(User.id).where(User.org_id == org.id)))
+                   .values(revoked_at=utcnow()))
+    audit(db, org_id=org.id, actor_id=principal.id, actor_email=principal.email, request=request,
+          action="organization.access_updated", entity_type="organization", entity_id=org.id,
+          details={"is_active": body.is_active})
+    db.commit()
+    return {"id": org.id, "is_active": org.is_active}
+
+
+@router.get("/admin/organizations/{org_id}/audit")
+def organization_audit(org_id: str, principal: PlatformAdmin, db: DB, p: Paging):
+    _super_admin(principal)
+    if not db.get(Organization, org_id):
+        raise AppError("Organization not found", code="not_found", status_code=404)
+    stmt = select(AuditLog).where(AuditLog.org_id == org_id)
+    page = repo_for(principal, db).paginate(stmt, AuditLog, page=p.page, page_size=p.page_size,
+        sort=p.sort, order=p.order, sortable=("created_at", "action"))
+    page["items"] = [audit_row(a) for a in page["items"]]
+    return page
 
 
 # ---------------------------------------------------------------- notifications (every user)

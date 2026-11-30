@@ -89,6 +89,11 @@ class TemplateOut(ORM):
     red_flags: list[dict]
     version: int
     source: str
+    approval_status: str = "approved"
+    approved_by: str | None = None
+    approved_at: datetime | None = None
+    review_note: str | None = None
+    generated_campaign_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -116,6 +121,7 @@ class CampaignIn(BaseModel):
     description: str = Field(default="", max_length=2000)
     template_id: str | None = Field(default=None, max_length=32)
     department_ids: list[str] = Field(default_factory=list, max_length=100)
+    target_ids: list[str] = Field(default_factory=list, max_length=500)
     scheduled_at: datetime | None = None
 
 
@@ -124,6 +130,7 @@ class CampaignUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     template_id: str | None = Field(default=None, max_length=32)
     department_ids: list[str] | None = Field(default=None, max_length=100)
+    target_ids: list[str] | None = Field(default=None, max_length=500)
     scheduled_at: datetime | None = None
 
 
@@ -141,6 +148,7 @@ class CampaignOut(ORM):
     template_difficulty: str | None = None
     department_ids: list[str] = []
     department_names: list[str] = []
+    target_ids: list[str] | None = None
     scheduled_at: datetime | None
     started_at: datetime | None
     completed_at: datetime | None

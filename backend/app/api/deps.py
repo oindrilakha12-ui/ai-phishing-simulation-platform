@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import Forbidden, Unauthorized
 from app.core.security import decode_token, sha256
 from app.db.base import utcnow
-from app.db.models import ApiKey, RevokedToken, User
+from app.db.models import ApiKey, Organization, RevokedToken, User
 from app.db.repository import TenantRepo
 from app.db.session import get_db
 
@@ -50,6 +50,10 @@ class Principal:
     def email(self) -> str | None:
         return self.user.email if self.user else f"api_key:{self.api_key.prefix}" if self.api_key else None
 
+    @property
+    def department_id(self) -> str | None:
+        return self.user.department_id if self.user else None
+
 
 def _user_from_access_token(db: Session, token: str) -> User:
     try:
@@ -61,7 +65,8 @@ def _user_from_access_token(db: Session, token: str) -> User:
     if db.scalar(select(RevokedToken.id).where(RevokedToken.jti == claims["jti"])):
         raise Unauthorized("Token has been revoked", code="token_revoked")
     user = db.get(User, claims["sub"])
-    if not user or not user.is_active or user.deleted_at is not None or user.org_id != claims.get("org"):
+    org = db.get(Organization, user.org_id) if user else None
+    if not user or not user.is_active or user.deleted_at is not None or user.org_id != claims.get("org") or not org or not org.is_active:
         raise Unauthorized("User no longer active")
     return user
 
@@ -99,7 +104,7 @@ def get_principal(request: Request, db: DB) -> Principal:
 CurrentPrincipal = Annotated[Principal, Depends(get_principal)]
 
 
-def require_role(min_role: str, api_scope: str | None = None):
+def require_role(min_role: str, api_scope: str | None = None, *, exclude_super_admin: bool = False):
     """RBAC guard. API keys pass only for read requests on endpoints that declare a matching scope."""
 
     def _dep(request: Request, principal: CurrentPrincipal) -> Principal:
@@ -107,6 +112,8 @@ def require_role(min_role: str, api_scope: str | None = None):
             if api_scope and api_scope in principal.scopes and request.method in SAFE_METHODS:
                 return principal
             raise Forbidden("API key lacks the required scope")
+        if exclude_super_admin and principal.role == "super_admin":
+            raise Forbidden("Super admins can only access platform management")
         if ROLE_RANK.get(principal.role, 0) < ROLE_RANK[min_role]:
             raise Forbidden(f"Requires role {min_role} or higher")
         return principal
@@ -121,10 +128,20 @@ def user_principal(principal: CurrentPrincipal) -> Principal:
     return principal
 
 
-Learner = Annotated[Principal, Depends(require_role("learner"))]
-Manager = Annotated[Principal, Depends(require_role("manager"))]
-Admin = Annotated[Principal, Depends(require_role("org_admin"))]
+Learner = Annotated[Principal, Depends(require_role("learner", exclude_super_admin=True))]
+Manager = Annotated[Principal, Depends(require_role("manager", exclude_super_admin=True))]
+Admin = Annotated[Principal, Depends(require_role("org_admin", exclude_super_admin=True))]
+PlatformAdmin = Annotated[Principal, Depends(require_role("org_admin"))]
 UserOnly = Annotated[Principal, Depends(user_principal)]
+
+
+def require_learner(principal: CurrentPrincipal) -> Principal:
+    if principal.role != "learner":
+        raise Forbidden("AI Studio is available to employees only")
+    return principal
+
+
+LearnerOnly = Annotated[Principal, Depends(require_learner)]
 
 
 def repo_for(principal: Principal, db: Session) -> TenantRepo:

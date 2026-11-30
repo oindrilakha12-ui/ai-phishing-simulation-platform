@@ -5,11 +5,12 @@ import { Badge } from "./ui";
 const TONE = { high: "red", medium: "amber", low: "slate" } as const;
 
 /** Highlighted list of indicators from the Indicator Analyst (heuristic + optional LLM note). */
-export function IndicatorList({ indicators }: { indicators: Indicator[] }) {
-  if (!indicators.length) return <p className="text-sm text-slate-600 dark:text-slate-400">No rule-based indicators fired.</p>;
+export function IndicatorList({ indicators }: { indicators?: Indicator[] | null }) {
+  const items = indicators ?? [];
+  if (!items.length) return <p className="text-sm text-slate-600 dark:text-slate-400">No rule-based indicators fired.</p>;
   return (
     <ul className="space-y-2">
-      {indicators.map((i) => (
+      {items.map((i) => (
         <li key={i.id} className={"rounded-md border-l-4 bg-white p-3 text-sm dark:bg-slate-900 " + (i.severity === "high" ? "border-red-600" : i.severity === "medium" ? "border-amber-500" : "border-slate-400")}>
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={TONE[i.severity]}>{i.severity}</Badge>

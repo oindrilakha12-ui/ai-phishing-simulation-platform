@@ -112,7 +112,11 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   if (loading || !user) return <Loading label="Checking your session…" />;
 
-  const items = NAV.filter((n) => atLeast(user.role, n.min) && (!n.only || user.role === n.only));
+  const items = NAV.filter((n) => user.role === "super_admin"
+    ? n.href === "/" || n.href === "/admin"
+    : atLeast(user.role, n.min) && (!n.only || user.role === n.only)
+      && (n.href !== "/ai" || user.role === "learner")
+      && (n.href !== "/reports" || user.role === "learner"));
   const isActive = (href: string) => (href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(href + "/"));
 
   return (

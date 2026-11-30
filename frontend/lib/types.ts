@@ -7,6 +7,7 @@ export interface User {
   role: Role;
   org_id: string;
   department_id: string | null;
+  department_name?: string | null;
   is_active: boolean;
   totp_enabled: boolean;
   leaderboard_opt_in: boolean;
@@ -73,6 +74,11 @@ export interface Template {
   red_flags: RedFlag[];
   version: number;
   source: string;
+  approval_status: "pending" | "approved" | "rejected";
+  approved_by: string | null;
+  approved_at: string | null;
+  review_note: string | null;
+  generated_campaign_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -87,6 +93,7 @@ export interface Campaign {
   template_difficulty: string | null;
   department_ids: string[];
   department_names: string[];
+  target_ids?: string[];
   scheduled_at: string | null;
   started_at: string | null;
   completed_at: string | null;

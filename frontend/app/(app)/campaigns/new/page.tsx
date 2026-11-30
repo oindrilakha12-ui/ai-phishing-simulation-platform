@@ -1,22 +1,24 @@
 "use client";
+import { Suspense } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { CampaignForm, formToPayload, toFormValue } from "@/components/campaign-form";
 import { useToast } from "@/components/toast";
 import { Card, PageHeader } from "@/components/ui";
 import { api } from "@/lib/api";
 import type { Campaign } from "@/lib/types";
 
-export default function NewCampaign() {
+function NewCampaignContent() {
   const router = useRouter();
   const qc = useQueryClient();
   const toast = useToast();
+  const params = useSearchParams();
   return (
     <>
       <PageHeader title="New campaign" subtitle="Campaigns start as drafts. Launching generates in-app previews and synthetic outcomes only." />
       <Card>
         <CampaignForm
-          initial={toFormValue()}
+          initial={{ ...toFormValue(), template_id: params.get("template") ?? "" }}
           submitLabel="Create draft"
           onSubmit={async (v) => {
             try {
@@ -32,4 +34,8 @@ export default function NewCampaign() {
       </Card>
     </>
   );
+}
+
+export default function NewCampaign() {
+  return <Suspense><NewCampaignContent /></Suspense>;
 }

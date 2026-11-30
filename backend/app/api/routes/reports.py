@@ -8,12 +8,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.ai import heuristics
-from app.api.deps import DB, Learner, Manager, Paging, UserOnly, repo_for
+from app.api.deps import DB, LearnerOnly, Manager, Paging, UserOnly, repo_for
 from app.core.cache import cache
 from app.core.errors import AppError
 from app.core.ratelimit import rate_limit
 from app.db.base import utcnow
-from app.db.models import Campaign, ReportedEmail, SimulationEvent, Target, Template, User
+from app.db.models import Campaign, Department, ReportedEmail, SimulationEvent, Target, Template, User
 from app.db.session import SessionLocal
 from app.services.audit import audit_p
 from app.services.notify import notify
@@ -23,14 +23,16 @@ router = APIRouter(prefix="/reports", tags=["report-phish"])
 
 
 class ReportIn(BaseModel):
+    campaign_id: str | None = None
     subject: str = Field(min_length=1, max_length=300)
-    raw_text: str = Field(min_length=10, max_length=50_000)
+    raw_text: str = Field(min_length=10, max_length=2_000)
 
 
-def report_out(r: ReportedEmail, reporter: str | None = None) -> dict:
+def report_out(r: ReportedEmail, reporter: str | None = None, department: str | None = None) -> dict:
     return {"id": r.id, "subject": r.subject, "status": r.status, "heuristic_score": r.heuristic_score,
             "analysis": r.analysis, "feedback": r.feedback, "matched_campaign_id": r.matched_campaign_id,
-            "reporter_user_id": r.reporter_user_id, "reporter": reporter, "created_at": r.created_at,
+            "reporter_user_id": r.reporter_user_id, "reporter": reporter, "department": department,
+            "created_at": r.created_at,
             "triaged_at": r.triaged_at, "raw_text": r.raw_text}
 
 
@@ -44,8 +46,12 @@ def triage_in_background(report_id: str) -> None:
         result = heuristics.analyze(r.raw_text)
         r.heuristic_score, r.analysis = result["score"], result
         subj = r.subject.strip().lower().removeprefix("fw:").removeprefix("fwd:").strip()
-        match = db.scalar(select(Campaign).join(Template, Template.id == Campaign.template_id).where(
-            Campaign.org_id == r.org_id, Campaign.deleted_at.is_(None), func.lower(Template.subject) == subj))
+        match = db.get(Campaign, r.matched_campaign_id) if r.matched_campaign_id else None
+        if match and (match.org_id != r.org_id or match.deleted_at is not None):
+            match = None
+        if not match:
+            match = db.scalar(select(Campaign).join(Template, Template.id == Campaign.template_id).where(
+                Campaign.org_id == r.org_id, Campaign.deleted_at.is_(None), func.lower(Template.subject) == subj))
         if match:
             r.matched_campaign_id = match.id
             r.analysis = {**result, "suggested_status": "confirmed_sim"}
@@ -64,10 +70,29 @@ def triage_in_background(report_id: str) -> None:
 
 
 @router.post("", status_code=201, dependencies=[Depends(rate_limit("report", "rate_limit_report"))])
-def submit_report(body: ReportIn, request: Request, principal: Learner, db: DB, background: BackgroundTasks,
+def submit_report(body: ReportIn, request: Request, principal: LearnerOnly, db: DB, background: BackgroundTasks,
                   _u: UserOnly):
+    matched_campaign_id = None
+    if body.campaign_id:
+        target = db.scalar(select(Target).where(Target.org_id == principal.org_id,
+                                                Target.user_id == principal.id,
+                                                Target.deleted_at.is_(None)))
+        delivered = db.scalar(select(SimulationEvent.id).where(
+            SimulationEvent.org_id == principal.org_id,
+            SimulationEvent.campaign_id == body.campaign_id,
+            SimulationEvent.target_id == (target.id if target else ""),
+            SimulationEvent.event_type == "delivered_preview",
+        ))
+        campaign = db.scalar(select(Campaign).where(Campaign.id == body.campaign_id,
+                                                    Campaign.org_id == principal.org_id,
+                                                    Campaign.deleted_at.is_(None)))
+        if not target or not delivered or not campaign:
+            raise AppError("Choose a simulation delivered to your inbox", code="invalid_simulation_report", status_code=404)
+        if not campaign.template or campaign.template.subject != body.subject:
+            raise AppError("The subject does not match the selected simulation", code="invalid_simulation_report", status_code=422)
+        matched_campaign_id = campaign.id
     r = repo_for(principal, db).add(ReportedEmail, reporter_user_id=principal.id, subject=body.subject,
-                                    raw_text=body.raw_text, status="new")
+                                    raw_text=body.raw_text, status="new", matched_campaign_id=matched_campaign_id)
     audit_p(db, principal, request, "report.submitted", "reported_email", r.id)
     managers = db.scalars(select(User.id).where(User.org_id == principal.org_id, User.is_active.is_(True),
                                                 User.role.in_(("manager", "org_admin")))).all()
@@ -85,7 +110,7 @@ def submit_report(body: ReportIn, request: Request, principal: Learner, db: DB, 
 
 
 @router.get("/mine")
-def my_reports(principal: Learner, db: DB, p: Paging):
+def my_reports(principal: LearnerOnly, db: DB, p: Paging):
     repo = repo_for(principal, db)
     page = repo.paginate(repo.query(ReportedEmail).where(ReportedEmail.reporter_user_id == principal.id),
                          ReportedEmail, page=p.page, page_size=p.page_size, sort=p.sort, order=p.order,
@@ -106,12 +131,16 @@ def triage_queue(principal: Manager, db: DB, p: Paging,
                          sortable=("created_at", "status", "heuristic_score"))
     names = dict(db.execute(select(User.id, User.full_name).where(
         User.id.in_([r.reporter_user_id for r in page["items"]]))).all())
-    page["items"] = [report_out(r, names.get(r.reporter_user_id)) for r in page["items"]]
+    departments = dict(db.execute(select(User.id, Department.name).join(
+        Department, Department.id == User.department_id).where(
+            User.id.in_([r.reporter_user_id for r in page["items"]]))).all())
+    page["items"] = [report_out(r, names.get(r.reporter_user_id), departments.get(r.reporter_user_id))
+                     for r in page["items"]]
     return page
 
 
 @router.get("/{report_id}")
-def get_report(report_id: str, principal: Learner, db: DB):
+def get_report(report_id: str, principal: LearnerOnly, db: DB):
     r = repo_for(principal, db).get(ReportedEmail, report_id)
     if principal.role == "learner" and r.reporter_user_id != principal.id:
         raise AppError("Report not found", code="not_found", status_code=404)

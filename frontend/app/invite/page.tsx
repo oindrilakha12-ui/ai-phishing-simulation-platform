@@ -1,5 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useAuth } from "@/components/providers";
 import { Button, Card, Input } from "@/components/ui";
@@ -8,6 +9,7 @@ import type { SessionInfo } from "@/lib/types";
 
 export default function InvitePage() {
   const router = useRouter();
+  const qc = useQueryClient();
   const { setSession } = useAuth();
   const [form, setForm] = useState({ code: "", full_name: "", password: "" });
   const [error, setError] = useState<string | null>(null);
@@ -19,6 +21,8 @@ export default function InvitePage() {
     setError(null);
     try {
       setSession(await api<SessionInfo>("/auth/invite/accept", { method: "POST", body: form }));
+      qc.invalidateQueries({ queryKey: ["targets"] });
+      qc.invalidateQueries({ queryKey: ["admin-users"] });
       router.replace("/");
     } catch (err) {
       if (err instanceof ApiError && Array.isArray(err.details)) {

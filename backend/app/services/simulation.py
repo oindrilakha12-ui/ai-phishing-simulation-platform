@@ -16,10 +16,28 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Campaign, Enrollment, SimulationEvent, Target
+from app.db.models import Campaign, Enrollment, SimulationEvent, Target, User
 from app.services.training import auto_enroll_for_failure
 
 BASE_CLICK = {"easy": 0.10, "medium": 0.20, "hard": 0.34}
+
+
+def campaign_targets(db: Session, campaign: Campaign) -> list[Target]:
+    """Resolve recipients, rechecking manager assignment when a campaign launches."""
+    stmt = select(Target).where(Target.org_id == campaign.org_id, Target.deleted_at.is_(None))
+    if campaign.target_ids is not None:
+        stmt = stmt.where(Target.id.in_(campaign.target_ids))
+        creator = db.get(User, campaign.created_by) if campaign.created_by else None
+        if creator and creator.role == "manager":
+            stmt = stmt.join(User, User.id == Target.user_id).where(Target.department_id == creator.department_id,
+                                                                   User.role == "learner",
+                                                                   User.is_active.is_(True))
+    else:
+        dept_ids = [d.id for d in campaign.departments]
+        if not dept_ids:
+            return []
+        stmt = stmt.where(Target.department_id.in_(dept_ids))
+    return db.scalars(stmt).unique().all()
 
 
 def _susceptibility(target_id: str) -> float:
@@ -35,11 +53,11 @@ def simulate_campaign(db: Session, campaign: Campaign, start: datetime, rng: ran
     improvement < 1 lowers click probability (used by the seed to show training working over time).
     """
     rng = rng or random.Random(int(hashlib.sha256(campaign.id.encode()).hexdigest()[:8], 16))
-    dept_ids = [d.id for d in campaign.departments]
-    if not dept_ids or campaign.template is None:
+    if campaign.template is None:
         return 0
-    targets = db.scalars(select(Target).where(Target.org_id == campaign.org_id, Target.deleted_at.is_(None),
-                                              Target.department_id.in_(dept_ids))).all()
+    targets = campaign_targets(db, campaign)
+    if not targets:
+        return 0
     trained = set(db.scalars(select(Enrollment.target_id).where(
         Enrollment.org_id == campaign.org_id, Enrollment.status == "completed")).all())
     difficulty = campaign.template.difficulty

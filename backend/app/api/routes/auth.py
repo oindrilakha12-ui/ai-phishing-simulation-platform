@@ -15,11 +15,12 @@ from app.core.errors import AppError, Forbidden, NotFound, Unauthorized
 from app.core.ratelimit import rate_limit
 from app.core.security import DUMMY_HASH, decode_token, hash_password, sha256, verify_password
 from app.db.base import utcnow
-from app.db.models import Invite, Target, User
+from app.db.models import Invite, Organization, Target, User
 from app.schemas.auth import InviteAccept, LoginIn, PasswordChange, SessionOut, TotpSetupOut, TotpVerifyIn, UserOut
 from app.schemas.common import Message
 from app.services.audit import audit, audit_p
 from app.services.auth_service import issue_session, lockout_until, revoke_session, rotate_refresh, session_payload
+from app.services.learners import ensure_learner_target
 from app.services.oidc import PROVIDERS, MockOIDCProvider
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -39,6 +40,10 @@ def login(body: LoginIn, request: Request, response: Response, db: DB,
     if user is None:
         verify_password(body.password, DUMMY_HASH)  # equalise timing; don't reveal unknown emails
         raise Unauthorized("Invalid email or password", code="invalid_credentials")
+
+    org = db.get(Organization, user.org_id)
+    if not org or not org.is_active:
+        raise Unauthorized("Organization access is disabled", code="organization_disabled")
 
     now = utcnow()
     if user.locked_until and user.locked_until > now:
@@ -90,6 +95,9 @@ def refresh(request: Request, response: Response, db: DB, body: RefreshIn | None
             raise Unauthorized("No refresh token")
         _check_csrf(request)
     user, tokens = rotate_refresh(db, response, request, raw)
+    org = db.get(Organization, user.org_id)
+    if not org or not org.is_active:
+        raise Unauthorized("Organization access is disabled", code="organization_disabled")
     return session_payload(db, user, tokens, include_token)
 
 
@@ -171,11 +179,21 @@ def accept_invite(body: InviteAccept, request: Request, response: Response, db: 
         raise NotFound("Invite code is invalid or expired", code="invalid_invite")
     if db.scalar(select(User.id).where(User.email == invite.email)):
         raise AppError("An account with this email already exists", code="email_taken", status_code=409)
+    if invite.role == "manager":
+        if not invite.department_id:
+            raise AppError("This invite has no department assigned", code="department_required", status_code=409)
+        if db.scalar(select(User.id).where(User.org_id == invite.org_id, User.role == "manager",
+                                           User.department_id == invite.department_id,
+                                           User.deleted_at.is_(None))):
+            raise AppError("This department already has a manager", code="manager_department_taken", status_code=409)
     user = User(org_id=invite.org_id, email=invite.email, full_name=body.full_name,
-                password_hash=hash_password(body.password), role=invite.role)
+                password_hash=hash_password(body.password), role=invite.role,
+                department_id=invite.department_id)
     db.add(user)
     invite.used_at = utcnow()
     db.flush()
+    if user.role == "learner":
+        ensure_learner_target(db, user)
     audit(db, org_id=invite.org_id, action="user.invite_accepted", entity_type="user", entity_id=user.id,
           actor_id=user.id, actor_email=user.email, request=request)
     tokens = issue_session(db, response, user)

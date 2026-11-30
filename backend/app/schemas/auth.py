@@ -21,6 +21,7 @@ class UserOut(ORM):
     role: str
     org_id: str
     department_id: str | None
+    manager_id: str | None = None
     is_active: bool
     totp_enabled: bool
     leaderboard_opt_in: bool

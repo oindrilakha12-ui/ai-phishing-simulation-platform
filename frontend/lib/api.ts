@@ -82,7 +82,7 @@ export async function api<T = unknown>(
   });
   if (res.status === 401 && opts.retry !== false && !path.startsWith("/auth/")) {
     const body = await res.clone().json().catch(() => ({}));
-    if (body?.error?.code === "token_expired" && (await tryRefresh())) {
+    if (["token_expired", "not_authenticated", "unauthorized"].includes(body?.error?.code) && (await tryRefresh())) {
       return api<T>(path, { ...opts, retry: false });
     }
   }
